@@ -28,7 +28,10 @@ fbtab writes a file those tools read as it is.
 - **Scripts written for isql run as they are.** `SET TERM` is understood; `SET LIST`, `SET COUNT`,
   `SET HEADING` and other display settings are ignored.
 - **All queries of a file are prepared before the first one runs**, so a typo in the last query
-  shows up at once.
+  shows up at once. `--prepare-only` stops there: mistakes and plans in seconds, nothing is run.
+- **The plan of every statement is on disk before it runs**, and after the run the same file says how
+  long each statement took and how many records the connection read from every table, in full and by
+  index (see "The plan file"). A query that hangs or is cancelled leaves both behind.
 - **Streams.** Rows go from the server to the file one by one; the size of the result does not matter.
 - **No half-written results.** Data goes to `<name>.tsv.part` and is renamed to `<name>.tsv` only
   when the query has finished.
@@ -58,6 +61,8 @@ fbtab --db <database> --user <user> [options] <file.sql> [<file.sql> ...]
   --compress             compress the connection (see "Slow links")
   --allow-dml            also run INSERT, UPDATE, DELETE and MERGE (see "Temporary tables")
   --isolation <mode>     read-committed (default) or snapshot
+  --prepare-only         prepare every statement and write the plans, run nothing
+  --cancel-file <path>   cancel the running statement, as Ctrl+C does, when this file appears
   --out <dir>            where to write (default: current directory)
   --version, --help
 ```
@@ -66,6 +71,7 @@ One line per sql file goes to standard output, progress goes to standard error:
 
 ```
 OK <name> rows=<n> sec=<s>
+PREPARED <name> sec=<s>                      (with --prepare-only)
 ERROR <name> <sqlstate or -> <message>
 CANCELLED <name> rows=<n> sec=<s>
 ```
@@ -76,7 +82,11 @@ CANCELLED <name> rows=<n> sec=<s>
 | 1 | at least one file failed (bad sql, refused statement); the other files were still run |
 | 2 | no connection or wrong credentials; the run stops at that file |
 | 3 | bad arguments, missing file, no password, fbclient cannot be loaded |
-| 4 | cancelled with Ctrl+C: the statement is cancelled on the server, the transaction rolled back |
+| 4 | cancelled with Ctrl+C or `--cancel-file`: the statement is cancelled on the server, the transaction rolled back |
+
+`--cancel-file` is for a script that starts fbtab with its output redirected and cannot send Ctrl+C to
+it: fbtab looks for the file twice a second and cancels when it appears. The file must not exist at
+the start.
 
 ### Slow links
 
@@ -136,10 +146,10 @@ temporary tables without `--allow-dml`.
 
 ## Output
 
-For `report.sql` fbtab writes `report.tsv` and `report.meta.json`. A second and third query in the
-same file give `report_2.tsv`, `report_3.tsv`, each with its own `.meta.json`. Only statements that
-return rows are counted: an INSERT or an `EXECUTE BLOCK` without `RETURNS` gives no file and takes no
-number.
+For `report.sql` fbtab writes `report.tsv`, `report.meta.json` and `report.plan.txt`. A second and
+third query in the same file give `report_2.tsv`, `report_3.tsv`, each with its own `.meta.json`; the
+plan file is one for the sql file. Only statements that return rows are counted: an INSERT or an
+`EXECUTE BLOCK` without `RETURNS` gives no file and takes no number.
 
 ### The tsv
 
@@ -205,7 +215,36 @@ unescape = lambda s: re.sub(r'\\(.)', lambda m: {'t': '\t', 'n': '\n', 'r': '\r'
 What was run and what came back: the sql text and its line in the file, row count, start and finish
 time, server time, engine version, user, isolation, whether the connection was compressed, and for
 every column its name, Firebird type,
-length, scale and whether it can be NULL.
+length, scale and whether it can be NULL. `seconds` has the time by stage: `prepare`, `execute` (until
+the cursor is open) and `fetch` (reading the rows). Firebird does most of the work, a sort included,
+when the first row is asked for, so the time of the query itself is usually in `fetch`.
+
+### The plan file
+
+`report.plan.txt` is written as soon as the statements are prepared, before anything runs, so the plan
+of a query that hangs is already there. For every statement: its number and line, the file it gives,
+the plan the old way (`PLAN JOIN (...)`) and the detailed one (Firebird 3+). `INSERT ... VALUES` is
+the exception: a list loaded into a temporary table can be thousands of them, and they have no plan.
+
+After the run, a failed or cancelled one too, fbtab adds how it went:
+
+```
+After the run: ok, 12.4 s in all
+statement 1: done, prepare 0.1 s, execute 0.0 s, fetch 12.2 s, rows 430
+
+Pages of this connection: reads 1 180, writes 0, fetches 2 304 551, marks 0
+
+Records of this connection by table (the system tables were read to prepare the statements):
+table          read in full  read by index       inserted        updated        deleted
+ORDER_LINES               0        418 220              0              0              0
+CUSTOMERS           1 250 000              0              0              0              0
+RDB$RELATIONS             0             31              0              0              0
+```
+
+The counters are those of the connection of this file since it was opened, taken from the monitoring
+tables (`MON$IO_STATS`, `MON$TABLE_STATS`) in a new transaction after the one of the file; any user
+sees them for its own connection. With several statements in a file they are for all of them together.
+A table "read in full" a million times over is the first thing to look for in a slow query.
 
 ## What protects the database
 
@@ -222,6 +261,8 @@ point 2 unless `--allow-dml` is given; with it, point 1 still keeps them off ord
 ## Limits
 
 - No parameters: the sql is run as written.
+- Through fbclient one statement can be at most 65535 bytes of UTF-8, comments included: the driver
+  passes its length as 16 bits. A longer one is refused before it is sent; `--managed` has no such limit.
 - Through fbclient an expression whose type is a zero-length string and which can be NULL (for example
   `nullif('', X)`) is written as `\N` in both cases: the driver does not tell them apart. A plain `''`
   and real columns are not affected.

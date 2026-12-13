@@ -39,6 +39,7 @@ namespace Fbtab.Cli
             try
             {
                 var options = Options.Parse(args, Environment.GetEnvironmentVariable);
+                using var watcher = WatchCancelFile(options.CancelFile, cancel);
                 foreach (var file in options.Files)
                 {
                     if (!File.Exists(file))
@@ -84,11 +85,45 @@ namespace Fbtab.Cli
             }
         }
 
+        // The caller that cannot send Ctrl+C to a child process (a script that started fbtab with its
+        // output redirected) creates the file instead; it is looked for twice a second.
+        private static Timer? WatchCancelFile(string? path, CancellationTokenSource cancel)
+        {
+            if (string.IsNullOrEmpty(path))
+            {
+                return null;
+            }
+
+            if (File.Exists(path))
+            {
+                throw new UsageException($"The cancel file is already there: {path}");
+            }
+
+            return new Timer(
+                _ =>
+                {
+                    try
+                    {
+                        if (File.Exists(path))
+                        {
+                            cancel.Cancel();
+                        }
+                    }
+                    catch (ObjectDisposedException)
+                    {
+                        // The run has ended between two looks.
+                    }
+                },
+                null,
+                TimeSpan.FromMilliseconds(500),
+                TimeSpan.FromMilliseconds(500));
+        }
+
         private static int Export(Options options, ConnectionSettings settings, CancellationToken cancel)
         {
             var live = !Console.IsErrorRedirected;
             var lastReport = DateTime.UtcNow;
-            var exporter = new Exporter(settings, options.OutDir, options.Isolation, options.AllowDml)
+            var exporter = new Exporter(settings, options.OutDir, options.Isolation, options.AllowDml, options.PrepareOnly)
             {
                 Progress = (name, rows) =>
                 {
@@ -127,6 +162,9 @@ namespace Fbtab.Cli
                 var seconds = outcome.Seconds.ToString("0.0", CultureInfo.InvariantCulture);
                 switch (outcome.Status)
                 {
+                    case ExportStatus.Ok when options.PrepareOnly:
+                        Console.Out.WriteLine($"PREPARED {outcome.Name} sec={seconds}");
+                        break;
                     case ExportStatus.Ok:
                         Console.Out.WriteLine($"OK {outcome.Name} rows={outcome.Rows} sec={seconds}");
                         break;

@@ -502,7 +502,7 @@ public sealed class IntegrationTests : IClassFixture<TestDatabase>, IDisposable
                 Assert.True(
                     outcome.Status is ExportStatus.Failed or ExportStatus.ConnectionFailed,
                     $"compress={compress}, break after {breakAfter}: {outcome.Status} {outcome.Message}");
-                Assert.False(string.IsNullOrWhiteSpace(outcome.Message));
+                Assert.False(string.IsNullOrWhiteSpace(outcome.Message), $"compress={compress}, break after {breakAfter}: {outcome.Status} [{outcome.SqlState}] no message");
             }
         }
 
@@ -532,9 +532,176 @@ public sealed class IntegrationTests : IClassFixture<TestDatabase>, IDisposable
                 Assert.True(
                     outcome.Status is ExportStatus.Failed or ExportStatus.ConnectionFailed,
                     $"{outcome.Status} {outcome.Message}");
-                Assert.False(string.IsNullOrWhiteSpace(outcome.Message));
+                Assert.False(string.IsNullOrWhiteSpace(outcome.Message), $"{outcome.Status} [{outcome.SqlState}] no message");
             }
         }
+    }
+
+    // Firebird 4+ names are up to 63 characters; the driver used to copy them into 32-byte fields.
+    private const string LongNames =
+        "select 1 \"КОЛИЧЕСТВО СТРОК В ЗАКАЗЕ\", 2 \"в т.ч. ДОПОЛНИТЕЛЬНЫЕ\", ID A_VERY_LONG_ALIAS_OF_MORE_THAN_THIRTY_TWO_CHARACTERS from MANY where ID < 3 order by ID;";
+
+    private void CheckLongNames(ConnectionSettings settings, string outName)
+    {
+        var outcome = Export(settings, outName, Sql("names", LongNames));
+        Assert.Equal(ExportStatus.Ok, outcome.Status);
+        var rows = ReadTsv(Path.Combine(_dir, outName, "names.tsv"));
+        Assert.Equal(["КОЛИЧЕСТВО СТРОК В ЗАКАЗЕ", "в т.ч. ДОПОЛНИТЕЛЬНЫЕ", "A_VERY_LONG_ALIAS_OF_MORE_THAN_THIRTY_TWO_CHARACTERS"], rows[0]);
+        Assert.Equal(["1", "2", "2"], rows[3]);
+    }
+
+    [IntegrationFact]
+    public void LongColumnNamesManaged() => CheckLongNames(_db.Managed!, "namesm");
+
+    [IntegrationFact(native: true)]
+    public void LongColumnNamesThroughFbclient() => CheckLongNames(_db.Native!, "namesn");
+
+    // More names than one answer of the server holds: they are asked for in several goes.
+    [IntegrationFact(native: true)]
+    public void ManyLongColumnNamesThroughFbclient()
+    {
+        var names = Enumerable.Range(1, 700).Select(i => $"КОЛОНКА С ДЛИННЫМ ИМЕНЕМ НОМЕР {i:0000} ДЛЯ ПРОВЕРКИ").ToArray();
+        var sql = "select " + string.Join(",\n", names.Select((n, i) => $"{i} \"{n}\"")) + "\nfrom rdb$database;";
+        var outcome = Export(_db.Native!, "manynames", Sql("manynames", sql));
+        Assert.Equal(ExportStatus.Ok, outcome.Status);
+        var rows = ReadTsv(Path.Combine(_dir, "manynames", "manynames.tsv"));
+        Assert.Equal(names, rows[0]);
+        Assert.Equal("699", rows[1][699]);
+    }
+
+    [IntegrationFact(native: true)]
+    public void StatementOverTheFbclientLimitIsRefusedInPlainWords()
+    {
+        var sql = Sql("huge", "select 1 from rdb$database /* " + new string('ж', 33_000) + " */;");
+        var outcome = Export(_db.Native!, "huge", sql);
+        Assert.Equal(ExportStatus.Failed, outcome.Status);
+        Assert.Contains("through fbclient at most 65535", outcome.Message);
+        Assert.Equal(ExportStatus.Ok, Export(_db.Managed!, "hugem", sql).Status);
+
+        // Just under the limit goes through.
+        var fits = Sql("fits", "select 1 from rdb$database /* " + new string('ж', 32_000) + " */;");
+        Assert.Equal(ExportStatus.Ok, Export(_db.Native!, "fits", fits).Status);
+    }
+
+    [IntegrationFact(native: true)]
+    public void ProcedureWithLongOutputNamesThroughFbclient()
+    {
+        var sql = Sql("block", """
+            set term ^ ;
+            execute block returns ("ОЧЕНЬ ДЛИННОЕ ИМЯ КОЛОНКИ БЛОКА" varchar(20)) as
+            begin
+              "ОЧЕНЬ ДЛИННОЕ ИМЯ КОЛОНКИ БЛОКА" = 'да';
+              suspend;
+            end^
+            """);
+        var outcome = Export(_db.Native!, "blockn", sql);
+        Assert.Equal(ExportStatus.Ok, outcome.Status);
+        Assert.Equal(
+            [["ОЧЕНЬ ДЛИННОЕ ИМЯ КОЛОНКИ БЛОКА"], ["да"]],
+            ReadTsv(Path.Combine(_dir, "blockn", "block.tsv")));
+    }
+
+    private void CheckPlanFile(ConnectionSettings settings, string outName)
+    {
+        var sql = Sql("plan", """
+            -- two statements: the plan of each is in the file
+            select count(*) C from MANY;
+
+            select NAME from MANY where ID = 7;
+            """);
+        var outcome = Export(settings, outName, sql);
+        Assert.Equal(ExportStatus.Ok, outcome.Status);
+        var text = File.ReadAllText(Path.Combine(_dir, outName, "plan.plan.txt"), Encoding.UTF8);
+        Assert.DoesNotContain('\r', text);
+        Assert.Contains("statement 1, line 2 -> plan.tsv", text);
+        Assert.Contains("PLAN (MANY NATURAL)", text);
+        Assert.Contains("Table \"MANY\" Full Scan", text);
+        Assert.Contains("statement 2, line 4 -> plan_2.tsv", text);
+        Assert.Contains("Unique Scan", text);
+
+        // After the run: the time of each statement and what the connection read.
+        var after = text[text.IndexOf("After the run: ok", StringComparison.Ordinal)..];
+        Assert.Contains("statement 1: done, prepare ", after);
+        Assert.Contains("statement 2: done, prepare ", after);
+        Assert.Contains(", rows 1", after);
+        Assert.Contains("Pages of this connection: reads ", after);
+        var many = after.Split('\n').Single(l => l.StartsWith("MANY ", StringComparison.Ordinal))
+            .Split(' ', StringSplitOptions.RemoveEmptyEntries);
+        Assert.Equal("20000", many[1] + many[2]);   // read in full: "20 000"
+        Assert.Equal("1", many[3]);                 // read by index
+        Assert.True(after.IndexOf("\nMANY ", StringComparison.Ordinal) < after.IndexOf("\nRDB$", StringComparison.Ordinal));
+
+        using var meta = JsonDocument.Parse(File.ReadAllText(Path.Combine(_dir, outName, "plan.meta.json")));
+        var seconds = meta.RootElement.GetProperty("seconds");
+        Assert.True(seconds.GetProperty("prepare").GetDouble() >= 0);
+        Assert.True(seconds.GetProperty("execute").GetDouble() >= 0);
+        Assert.True(seconds.GetProperty("fetch").GetDouble() >= 0);
+    }
+
+    [IntegrationFact]
+    public void PlanFileHasPlansAndCountersManaged() => CheckPlanFile(_db.Managed!, "planm");
+
+    [IntegrationFact(native: true)]
+    public void PlanFileHasPlansAndCountersThroughFbclient() => CheckPlanFile(_db.Native!, "plann");
+
+    [IntegrationFact]
+    public void DmlWithSelectHasAPlanAndPlainInsertDoesNot()
+    {
+        var sql = Sql("dmlplan", """
+            insert into LIST values (1, 'a');
+            insert into LIST select ID, NAME from MANY where ID between 10 and 19;
+            select count(*) from LIST;
+            """);
+        var outcome = ExportDml(_db.Managed!, "dmlplan", sql);
+        Assert.Equal(ExportStatus.Ok, outcome.Status);
+        Assert.Equal([["COUNT"], ["11"]], ReadTsv(Path.Combine(_dir, "dmlplan", "dmlplan.tsv")));
+        var text = File.ReadAllText(Path.Combine(_dir, "dmlplan", "dmlplan.plan.txt"), Encoding.UTF8);
+        Assert.Contains("statement 1, line 1, no rows", text);
+        Assert.Contains("(INSERT ... VALUES: not prepared in advance)", text);
+        Assert.Contains("statement 2, line 2, no rows", text);
+        Assert.Contains("PLAN (MANY INDEX (", text);
+        Assert.Contains("statement 3, line 3 -> dmlplan.tsv", text);
+        Assert.DoesNotContain("statement 1: ", text[text.IndexOf("After the run", StringComparison.Ordinal)..]);
+    }
+
+    [IntegrationFact]
+    public void PrepareOnlyWritesPlansAndRunsNothing()
+    {
+        var exporter = new Exporter(_db.Managed!, Path.Combine(_dir, "prep"), prepareOnly: true);
+        var watch = System.Diagnostics.Stopwatch.StartNew();
+        var outcome = exporter.ExportFile(Sql("prep", Slow));
+        Assert.Equal(ExportStatus.Ok, outcome.Status);
+        Assert.True(watch.Elapsed < TimeSpan.FromSeconds(10), $"prepare took {watch.Elapsed}");
+        Assert.Equal(0, outcome.Rows);
+        Assert.Empty(outcome.Files);
+        Assert.Equal(["prep.plan.txt"], Directory.GetFiles(Path.Combine(_dir, "prep")).Select(Path.GetFileName));
+        var text = File.ReadAllText(Path.Combine(_dir, "prep", "prep.plan.txt"), Encoding.UTF8);
+        Assert.Contains("PLAN ", text);
+        Assert.DoesNotContain("After the run", text);
+    }
+
+    [IntegrationFact]
+    public void PrepareOnlyFindsAMistake()
+    {
+        var exporter = new Exporter(_db.Managed!, Path.Combine(_dir, "prepbad"), prepareOnly: true);
+        var outcome = exporter.ExportFile(Sql("prepbad", "select ID from MANY;\n\nselect NAME, count(*) from MANY;"));
+        Assert.Equal(ExportStatus.Failed, outcome.Status);
+        Assert.StartsWith("line 3:", outcome.Message);
+        Assert.Empty(Directory.GetFiles(Path.Combine(_dir, "prepbad")));
+    }
+
+    [IntegrationFact]
+    public void FailedRunKeepsThePlanAndSaysWhereItStopped()
+    {
+        var sql = Sql("failed", "select ID, 1 / (ID - 10000) X from MANY order by ID;\n\nselect 1 from rdb$database;");
+        var outcome = Export(_db.Managed!, "failed", sql);
+        Assert.Equal(ExportStatus.Failed, outcome.Status);
+        var text = File.ReadAllText(Path.Combine(_dir, "failed", "failed.plan.txt"), Encoding.UTF8);
+        Assert.Contains("PLAN ", text);
+        var after = text[text.IndexOf("After the run: failed", StringComparison.Ordinal)..];
+        Assert.Contains("statement 1: failed", after);
+        Assert.Contains("statement 2: not started", after);
+        Assert.Contains("\nMANY ", after);
     }
 
     private const string Slow = "select count(*) from MANY a, MANY b, MANY c;";
@@ -547,6 +714,13 @@ public sealed class IntegrationTests : IClassFixture<TestDatabase>, IDisposable
         Assert.Equal(ExportStatus.Cancelled, outcome.Status);
         Assert.True(watch.Elapsed < TimeSpan.FromSeconds(20), $"cancel took {watch.Elapsed}");
         Assert.False(File.Exists(Path.Combine(_dir, outName, outName + ".tsv")));
+
+        // The plan was on disk before the query started, and the counters were still read after the cancel.
+        var text = File.ReadAllText(Path.Combine(_dir, outName, outName + ".plan.txt"), Encoding.UTF8);
+        Assert.Contains("PLAN ", text);
+        var after = text[text.IndexOf("After the run: cancelled", StringComparison.Ordinal)..];
+        Assert.Contains("statement 1: cancelled", after);
+        Assert.Contains("\nMANY ", after);
     }
 
     [IntegrationFact]
