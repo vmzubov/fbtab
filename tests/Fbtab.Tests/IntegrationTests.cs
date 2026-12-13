@@ -667,7 +667,7 @@ public sealed class IntegrationTests : IClassFixture<TestDatabase>, IDisposable
     [IntegrationFact]
     public void PrepareOnlyWritesPlansAndRunsNothing()
     {
-        var exporter = new Exporter(_db.Managed!, Path.Combine(_dir, "prep"), prepareOnly: true);
+        using var exporter = new Exporter(_db.Managed!, Path.Combine(_dir, "prep"), prepareOnly: true);
         var watch = System.Diagnostics.Stopwatch.StartNew();
         var outcome = exporter.ExportFile(Sql("prep", Slow));
         Assert.Equal(ExportStatus.Ok, outcome.Status);
@@ -683,11 +683,35 @@ public sealed class IntegrationTests : IClassFixture<TestDatabase>, IDisposable
     [IntegrationFact]
     public void PrepareOnlyFindsAMistake()
     {
-        var exporter = new Exporter(_db.Managed!, Path.Combine(_dir, "prepbad"), prepareOnly: true);
+        using var exporter = new Exporter(_db.Managed!, Path.Combine(_dir, "prepbad"), prepareOnly: true);
         var outcome = exporter.ExportFile(Sql("prepbad", "select ID from MANY;\n\nselect NAME, count(*) from MANY;"));
         Assert.Equal(ExportStatus.Failed, outcome.Status);
         Assert.StartsWith("line 3:", outcome.Message);
         Assert.Empty(Directory.GetFiles(Path.Combine(_dir, "prepbad")));
+    }
+
+    [IntegrationFact]
+    public void PrepareOnlyKeepsOneConnectionForAllFiles()
+    {
+        // Opening a connection over a slow link takes seconds: a package of many files is prepared on one.
+        int Others()
+        {
+            using var look = Connector.Open(_db.Managed!);
+            using var command = new FbCommand(
+                "select count(*) from MON$ATTACHMENTS where MON$ATTACHMENT_ID <> current_connection and MON$REMOTE_PROTOCOL is not null",
+                look);
+            return Convert.ToInt32(command.ExecuteScalar(), System.Globalization.CultureInfo.InvariantCulture);
+        }
+
+        var before = Others();
+        var exporter = new Exporter(_db.Managed!, Path.Combine(_dir, "prepone"), prepareOnly: true);
+        Assert.Equal(ExportStatus.Ok, exporter.ExportFile(Sql("prepone1", "select ID from MANY;")).Status);
+        Assert.Equal(ExportStatus.Failed, exporter.ExportFile(Sql("prepone2", "select NO_SUCH from MANY;")).Status);
+        Assert.Equal(ExportStatus.Ok, exporter.ExportFile(Sql("prepone3", "select NAME from MANY;")).Status);
+        Assert.Equal(before + 1, Others());
+        exporter.Dispose();
+        Assert.Equal(before, Others());
+        Assert.True(File.Exists(Path.Combine(_dir, "prepone", "prepone3.plan.txt")));
     }
 
     [IntegrationFact]

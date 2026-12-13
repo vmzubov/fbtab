@@ -40,7 +40,8 @@ internal sealed record Options(
           --isolation <mode>     read-committed (default) or snapshot; a file can ask for its own
                                  with a first-lines comment "-- isolation: snapshot"
           --prepare-only         prepare every statement and write the plans, run nothing: mistakes
-                                 and plans in seconds, before a long run
+                                 and plans in seconds, before a long run; all files share
+                                 one connection
           --cancel-file <path>   cancel the running statement, as Ctrl+C does, when this file appears
           --out <dir>            where to write (default: current directory)
           --version, --help

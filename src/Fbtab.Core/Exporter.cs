@@ -37,13 +37,14 @@ public sealed record ColumnInfo(string Name, string Type, int? Length, int? Scal
 /// <summary>Runs sql files, each on its own connection in its own read-only transaction, and writes tsv.</summary>
 /// <param name="allowDml">Run INSERT, UPDATE, DELETE and MERGE too. The transaction stays read only, so the server
 /// lets them change global temporary tables only: a list loaded into one can then be joined in a query.</param>
-/// <param name="prepareOnly">Prepare the statements and write their plans, run nothing.</param>
+/// <param name="prepareOnly">Prepare the statements and write their plans, run nothing. All files then share one
+/// connection (opening one can take seconds over a slow link); dispose the exporter to close it.</param>
 public sealed partial class Exporter(
     ConnectionSettings settings,
     string outDir,
     Isolation defaultIsolation = Isolation.ReadCommitted,
     bool allowDml = false,
-    bool prepareOnly = false)
+    bool prepareOnly = false) : IDisposable
 {
     private static readonly UTF8Encoding Utf8NoBom = new(encoderShouldEmitUTF8Identifier: false);
 
@@ -54,6 +55,9 @@ public sealed partial class Exporter(
     private const int MaxNativeStatementBytes = 65535;
 
     private bool _compressionWarned;
+
+    // With prepareOnly: the connection kept from one file to the next.
+    private FbConnection? _kept;
 
     /// <summary>Called from the reading thread about once a second: file name and rows written so far.</summary>
     public Action<string, long>? Progress { get; set; }
@@ -116,7 +120,7 @@ public sealed partial class Exporter(
         FbConnection connection;
         try
         {
-            connection = Connector.Open(settings);
+            connection = _kept ?? Connector.Open(settings);
         }
         catch (FbException e)
         {
@@ -138,6 +142,12 @@ public sealed partial class Exporter(
                 AppendRun(connection, planPath, run, outcome);
             }
 
+            // A statement that failed to prepare leaves the connection as it was; a lost one is not kept.
+            if (prepareOnly && outcome.Status != ExportStatus.ConnectionFailed)
+            {
+                _kept = connection;
+            }
+
             return outcome;
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException)
@@ -146,14 +156,31 @@ public sealed partial class Exporter(
         }
         finally
         {
-            try
+            if (!ReferenceEquals(connection, _kept))
             {
-                connection.Dispose();
+                Close(connection);
             }
-            catch (Exception e) when (!IsFatal(e))
-            {
-                // A connection left in a bad state may fail to close; the outcome is already decided.
-            }
+        }
+    }
+
+    public void Dispose()
+    {
+        if (_kept is not null)
+        {
+            Close(_kept);
+            _kept = null;
+        }
+    }
+
+    private static void Close(FbConnection connection)
+    {
+        try
+        {
+            connection.Dispose();
+        }
+        catch (Exception e) when (!IsFatal(e))
+        {
+            // A connection left in a bad state may fail to close; the outcome is already decided.
         }
     }
 

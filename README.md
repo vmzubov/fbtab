@@ -28,7 +28,8 @@ fbtab writes a file those tools read as it is.
 - **Scripts written for isql run as they are.** `SET TERM` is understood; `SET LIST`, `SET COUNT`,
   `SET HEADING` and other display settings are ignored.
 - **All queries of a file are prepared before the first one runs**, so a typo in the last query
-  shows up at once. `--prepare-only` stops there: mistakes and plans in seconds, nothing is run.
+  shows up at once. `--prepare-only` stops there: mistakes and plans in seconds, nothing is run;
+  all files then share one connection, which over a slow link saves seconds a file.
 - **The plan of every statement is on disk before it runs**, and after the run the same file says how
   long each statement took and how many records the connection read from every table, in full and by
   index (see "The plan file"). A query that hangs or is cancelled leaves both behind.
