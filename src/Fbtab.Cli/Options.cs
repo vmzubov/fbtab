@@ -12,6 +12,8 @@ internal sealed record Options(
     bool Managed,
     bool Compress,
     bool AllowDml,
+    bool PrepareOnly,
+    string? CancelFile,
     Isolation Isolation,
     string OutDir,
     IReadOnlyList<string> Files)
@@ -37,6 +39,10 @@ internal sealed record Options(
                                  so the server lets them change global temporary tables and nothing else
           --isolation <mode>     read-committed (default) or snapshot; a file can ask for its own
                                  with a first-lines comment "-- isolation: snapshot"
+          --prepare-only         prepare every statement and write the plans, run nothing: mistakes
+                                 and plans in seconds, before a long run; all files share
+                                 one connection
+          --cancel-file <path>   cancel the running statement, as Ctrl+C does, when this file appears
           --out <dir>            where to write (default: current directory)
           --version, --help
 
@@ -45,11 +51,13 @@ internal sealed record Options(
 
         Each file runs on its own connection in a read-only transaction. Results: <file>.tsv and
         <file>.meta.json; the second and later queries of a file give <file>_2.tsv and so on.
+        <file>.plan.txt has the plan of every statement, written before anything runs, and after
+        the run the time of each statement and what the connection read, by table.
 
         Exit codes: 0 ok, 1 a file failed, 2 no connection or wrong credentials, 3 usage, 4 cancelled.
         """;
 
-    private static readonly HashSet<string> WithValue = ["--db", "--user", "--role", "--charset", "--fbclient", "--isolation", "--out"];
+    private static readonly HashSet<string> WithValue = ["--db", "--user", "--role", "--charset", "--fbclient", "--isolation", "--out", "--cancel-file"];
 
     public static Options Parse(IReadOnlyList<string> args, Func<string, string?> env)
     {
@@ -58,6 +66,7 @@ internal sealed record Options(
         var managed = false;
         var compress = false;
         var allowDml = false;
+        var prepareOnly = false;
         for (var i = 0; i < args.Count; i++)
         {
             var arg = args[i];
@@ -72,6 +81,10 @@ internal sealed record Options(
             else if (arg == "--allow-dml")
             {
                 allowDml = true;
+            }
+            else if (arg == "--prepare-only")
+            {
+                prepareOnly = true;
             }
             else if (WithValue.Contains(arg))
             {
@@ -136,6 +149,8 @@ internal sealed record Options(
             managed,
             compress,
             allowDml,
+            prepareOnly,
+            values.GetValueOrDefault("--cancel-file"),
             isolation,
             values.GetValueOrDefault("--out") ?? ".",
             files);

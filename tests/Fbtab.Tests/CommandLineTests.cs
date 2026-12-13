@@ -51,6 +51,49 @@ public class CommandLineTests
     }
 
     [Fact]
+    public void ParsesPrepareOnlyAndCancelFile()
+    {
+        var o = Options.Parse(["--db", "h:a", "--user", "U", "--prepare-only", "--cancel-file", "stop.flag", "a.sql"], NoEnv);
+        Assert.True(o.PrepareOnly);
+        Assert.Equal("stop.flag", o.CancelFile);
+        var plain = Options.Parse(["--db", "h:a", "--user", "U", "a.sql"], NoEnv);
+        Assert.False(plain.PrepareOnly);
+        Assert.Null(plain.CancelFile);
+    }
+
+    [Theory]
+    [InlineData("SHORT", null)]
+    [InlineData("КОЛИЧЕСТВО СТРОЧЕК", "КОЛИЧЕСТВО СТРОЧ")]                                       // 18 letters, 35 bytes
+    [InlineData("A_VERY_LONG_ALIAS_OF_MORE_THAN_THIRTY_TWO_CHARACTERS", "A_VERY_LONG_ALIAS_OF_MORE_THAN_T")]
+    [InlineData("ABCDEFGHIJKLMNOPQRSTUVWXYZ01234\U0001F600", "ABCDEFGHIJKLMNOPQRSTUVWXYZ01234")]    // no half of a pair
+    public void NamesAreCutToWhatTheOldStructureHolds(string name, string? expected)
+    {
+        Assert.Equal(expected, NativeNames.Fit(name));
+        Assert.True(System.Text.Encoding.UTF8.GetByteCount(expected ?? name) <= 32);
+    }
+
+    [Fact]
+    public void ReadsColumnNamesFromTheServerAnswer()
+    {
+        // select, describe_vars 2, (seq 1, alias "A", end), (seq 2, alias "ЖЫ", end), info_end
+        byte[] answer = [4, 7, 4, 0, 2, 0, 0, 0, 9, 4, 0, 1, 0, 0, 0, 19, 1, 0, (byte)'A', 8, 9, 4, 0, 2, 0, 0, 0, 19, 4, 0, 0xD0, 0x96, 0xD0, 0xAB, 8, 1];
+        var names = new Dictionary<int, string>();
+        var count = -1;
+        Assert.True(NativeNames.Parse(answer, System.Text.Encoding.UTF8, names, ref count));
+        Assert.Equal(2, count);
+        Assert.Equal("A", names[1]);
+        Assert.Equal("ЖЫ", names[2]);
+
+        // Cut short by the server: what has come is kept, the rest is asked for again.
+        names.Clear();
+        Assert.True(NativeNames.Parse(answer.AsSpan(0, 20).ToArray().Append((byte)2).ToArray(), System.Text.Encoding.UTF8, names, ref count));
+        Assert.Equal([1], names.Keys);
+
+        // Not an answer of this kind.
+        Assert.False(NativeNames.Parse([4, 7, 4, 0, 2, 0], System.Text.Encoding.UTF8, names, ref count));
+    }
+
+    [Fact]
     public void ParsesAllowDml() =>
         Assert.True(Options.Parse(["--db", "h:a", "--user", "U", "--allow-dml", "a.sql"], NoEnv).AllowDml);
 
